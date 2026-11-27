@@ -1,5 +1,15 @@
-# Solving a 2D homogeneous Poisson's equation with a given source function
-# and Zero & NON-ZERO Dirichlet B.C. using Finite Difference Method (FDM)
+# Solving the 2D variable-coefficient Poisson problem
+#
+#       -div( k(x,y) grad u ) = f(x,y)      on a rectangle
+#
+# with Dirichlet and/or Neumann boundary conditions on each side, using a
+# conservative (finite-volume style) Finite Difference Method on a
+# node-centred grid.
+#
+#   Dirichlet:  u = g_D(x,y)
+#   Neumann:    k du/dn = g_N(x,y)    (n = outward unit normal)
+#
+# Setting k = 1 recovers the constant-coefficient Poisson equation.
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -7,200 +17,243 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as la
 
 
+# ----------------------------------------------------------------------------
+# Grid
+# ----------------------------------------------------------------------------
 def generate_grid(LeftX, LeftY, RightX, RightY, Nx, Ny):
-    
-    """ Inputs: X and Y co-ordinates of the domain and the no. of intervals in each direction 
-    Returns arrays x and y of the grid points and dx,dy - the mesh size """
+    """ Full grid INCLUDING boundary nodes, shape (Nx+1, Ny+1).
+    Uses linspace (not mgrid with a float step) so the number of points is
+    always exactly Nx+1 / Ny+1. Returns x, y, dx, dy. """
 
-    dx = (RightX-LeftX)/Nx
-    dy = (RightY-LeftY)/Ny
+    dx = (RightX - LeftX) / Nx
+    dy = (RightY - LeftY) / Ny
 
-    x,y = np.mgrid[LeftX+dx:RightX:dx,LeftY+dy:RightY:dy]
+    xv = np.linspace(LeftX, RightX, Nx + 1)
+    yv = np.linspace(LeftY, RightY, Ny + 1)
 
-    return x,y,dx,dy
+    x, y = np.meshgrid(xv, yv, indexing='ij')
 
-
-def FDLaplacian2D(Nx,Ny,dx,dy):
-    
-    """ Inputs: no. of intervals Nx and Ny, and the resulting mesh size 
-    Returns A - sparse csc format of the FD matrix """
-
-    Dx = (1/dx)*(sp.diags([1,-1],[0,-1],shape=(Nx,Nx-1)))
-
-    Dy = (1/dy)*(sp.diags([1,-1],[0,-1],shape=(Ny,Ny-1)))
-
-    DxT = Dx.transpose()
-    DyT = Dy.transpose()
-
-    Lxx = DxT.dot(Dx)
-    Lyy = DyT.dot(Dy)
-
-    Ix = sp.eye(Nx-1,Nx-1)
-    Iy = sp.eye(Ny-1,Ny-1)
-
-    A = (sp.kron(Iy,Lxx) + sp.kron(Lyy,Ix)).tocsc()
-
-    return A
+    return x, y, dx, dy
 
 
-def sourcefunc(x,y,Nx,Ny):
-    
-    """ Evaluates the given source function f on the generated grid points 
-    f(x,y) = sum_{i=1..9} sum_{j=1..4} exp(alpha*(x-i)^2 + alpha*(y-j)^2) 
-    Inputs: grid points x and y, and the no. of intervals Nx and Ny 
-    Return an array f of the source function evaluated at grid points """
+# ----------------------------------------------------------------------------
+# Problem data
+# ----------------------------------------------------------------------------
+def sourcefunc(x, y):
+    """ f(x,y) = sum_{i=1..9} sum_{j=1..4} exp(alpha*(x-i)^2 + alpha*(y-j)^2)
+    Vectorised: works on whole arrays at once. """
 
-    alpha = -40
+    alpha = -40.0
+    f = np.zeros_like(x)
 
-    f = np.zeros(shape=(Nx-1,Ny-1))
-
-    for m in range(Nx-1):
-        for n in range(Ny-1):
-
-            for i in range(1,10):
-                for j in range(1,5):
-
-                    f[m,n] += np.exp(alpha*(x[m,n]-i)**2 +alpha*(y[m,n]-j)**2)
+    for i in range(1, 10):
+        for j in range(1, 5):
+            f += np.exp(alpha * (x - i)**2 + alpha * (y - j)**2)
 
     return f
 
 
-def boundary_value(x,y):
+def coefficient(x, y):
+    """ Example variable coefficient k(x,y) > 0 (smooth, 1 to ~5). """
 
-    """
-    Example non-zero Dirichlet BC
-    """
-
-    return 1*np.ones_like(x)
+    return 1.0 + 4.0 * np.exp(-((x - 5.0)**2 + (y - 2.5)**2) / 4.0)
 
 
-def apply_nonzero_dirichlet(f,Nx,Ny,dx,dy,LeftX,RightX,LeftY,RightY):
-    
-    """ Modifies the RHS vector to include non zero dirichlet BC """
-    
-    f_mod = f.copy()
+def _as_func(g):
+    """ Allow BC data to be given either as a constant or as a function. """
 
-    x = np.linspace(LeftX,RightX,Nx+1)
-    y = np.linspace(LeftY,RightY,Ny+1)
-
-    # LEFT boundary
-    for j in range(Ny-1):
-
-        bc = boundary_value(LeftX,y[j+1])
-
-        f_mod[0,j] += bc/(dx*dx)
-
-    # RIGHT boundary
-    for j in range(Ny-1):
-
-        bc = boundary_value(RightX,y[j+1])
-
-        f_mod[Nx-2,j] += bc/(dx*dx)
-
-    # BOTTOM boundary
-    for i in range(Nx-1):
-
-        bc = boundary_value(x[i+1],LeftY)
-
-        f_mod[i,0] += bc/(dy*dy)
-
-    # TOP boundary
-    for i in range(Nx-1):
-
-        bc = boundary_value(x[i+1],RightY)
-
-        f_mod[i,Ny-2] += bc/(dy*dy)
-
-    return f_mod
+    if callable(g):
+        return g
+    return lambda x, y: g * np.ones_like(x)
 
 
-def solve(A,f,Nx,Ny,LeftX,RightX,LeftY,RightY,order="f"):
-    
-    """ Given the system matrix A and the source function f, 
-    return the solution u on each grid point 
-    order = 'f' corresponds to lexicographic ordering """
+# ----------------------------------------------------------------------------
+# Assembly
+# ----------------------------------------------------------------------------
+def face_coefficients(k):
+    """ Coefficient at the midpoints between neighbouring nodes using the
+    harmonic mean (the correct choice for conservative schemes, also for
+    jumps in k). Returns kx (Nx, Ny+1) and ky (Nx+1, Ny). """
 
-    # reshape RHS
-    fLX = f.reshape(-1, order=order)
+    kx = 2.0 * k[:-1, :] * k[1:, :] / (k[:-1, :] + k[1:, :])
+    ky = 2.0 * k[:, :-1] * k[:, 1:] / (k[:, :-1] + k[:, 1:])
 
-    # solve linear system
-    u = la.spsolve(A,fLX)
-
-    u2d = u.reshape(f.shape, order=order)
-
-    uArr = np.zeros((Nx+1,Ny+1))
-
-    # interior
-    uArr[1:-1,1:-1] = u2d
-
-    x = np.linspace(LeftX,RightX,Nx+1)
-    y = np.linspace(LeftY,RightY,Ny+1)
-
-    # left/right boundaries
-    for j in range(Ny+1):
-
-        uArr[0,j] = boundary_value(LeftX,y[j])
-
-        uArr[-1,j] = boundary_value(RightX,y[j])
-
-    # bottom/top boundaries
-    for i in range(Nx+1):
-
-        uArr[i,0] = boundary_value(x[i],LeftY)
-
-        uArr[i,-1] = boundary_value(x[i],RightY)
-
-    return uArr
+    return kx, ky
 
 
-def plot_field(field,LeftX,RightX,LeftY,RightY,title):
+def assemble_system(x, y, dx, dy, f, k, bc):
+    """ Builds the sparse matrix A and RHS b for all (Nx+1)*(Ny+1) nodes.
+
+    bc is a dict with keys 'left','right','bottom','top', each a tuple
+    (type, value) with type in {'dirichlet','neumann'} and value a constant
+    or a function g(x,y).
+
+    Each node owns a control volume (half-size at boundaries). The flux
+    balance over that volume gives the stencil; a Neumann condition simply
+    prescribes the flux through the boundary face. Dirichlet nodes are
+    replaced by identity rows. """
+
+    Nx1, Ny1 = x.shape
+    Nx, Ny = Nx1 - 1, Ny1 - 1
+    N = Nx1 * Ny1
+
+    idx = np.arange(N).reshape(Nx1, Ny1)    # node numbering, y fastest
+
+    # control-volume widths (half at the boundary)
+    Vx = np.full(Nx1, dx); Vx[[0, -1]] = dx / 2
+    Vy = np.full(Ny1, dy); Vy[[0, -1]] = dy / 2
+    VX, VY = np.meshgrid(Vx, Vy, indexing='ij')
+
+    kx, ky = face_coefficients(k)
+
+    rows, cols, vals = [], [], []
+
+    # x-direction faces: between node (i,j) and (i+1,j)
+    p = idx[:-1, :].ravel(); q = idx[1:, :].ravel()
+    cp = (kx / (dx * VX[:-1, :])).ravel()
+    cq = (kx / (dx * VX[1:, :])).ravel()
+    rows += [p, p, q, q]
+    cols += [p, q, q, p]
+    vals += [cp, -cp, cq, -cq]
+
+    # y-direction faces: between node (i,j) and (i,j+1)
+    p = idx[:, :-1].ravel(); q = idx[:, 1:].ravel()
+    cp = (ky / (dy * VY[:, :-1])).ravel()
+    cq = (ky / (dy * VY[:, 1:])).ravel()
+    rows += [p, p, q, q]
+    cols += [p, q, q, p]
+    vals += [cp, -cp, cq, -cq]
+
+    A = sp.coo_matrix((np.concatenate(vals),
+                       (np.concatenate(rows), np.concatenate(cols))),
+                      shape=(N, N)).tolil()
+
+    b = f.copy()
+
+    # --- boundary conditions ------------------------------------------------
+    # side -> (node slice, outward-normal cell width)
+    sides = {
+        'left':   ((0,  slice(None)), dx / 2),
+        'right':  ((-1, slice(None)), dx / 2),
+        'bottom': ((slice(None), 0),  dy / 2),
+        'top':    ((slice(None), -1), dy / 2),
+    }
+
+    if not any(bc[s][0] == 'dirichlet' for s in sides):
+        raise ValueError("Pure Neumann problem is singular: "
+                         "at least one side needs a Dirichlet condition.")
+
+    # Neumann first (adds flux to RHS), Dirichlet afterwards (overrides)
+    for side, (sl, half) in sides.items():
+        kind, g = bc[side]
+        if kind == 'neumann':
+            b[sl] += _as_func(g)(x[sl], y[sl]) / half
+
+    for side, (sl, half) in sides.items():
+        kind, g = bc[side]
+        if kind == 'dirichlet':
+            nodes = idx[sl].ravel()
+            vals_D = _as_func(g)(x[sl], y[sl]).ravel()
+            for n, v in zip(nodes, vals_D):
+                A.rows[n] = [n]
+                A.data[n] = [1.0]
+                b.flat[n] = v
+
+    return A.tocsc(), b.reshape(-1)
+
+
+# ----------------------------------------------------------------------------
+# Solve
+# ----------------------------------------------------------------------------
+def solve(A, b, shape):
+    """ Solve A u = b and return u on the (Nx+1, Ny+1) grid. """
+
+    return la.spsolve(A, b).reshape(shape)
+
+
+# ----------------------------------------------------------------------------
+# Plotting
+# ----------------------------------------------------------------------------
+def plot_field(field, LeftX, RightX, LeftY, RightY, title):
 
     plt.figure()
-
-    plt.imshow(field.transpose(),origin='lower',extent=[LeftX,RightX,LeftY,RightY])
-
+    plt.imshow(field.T, origin='lower', extent=[LeftX, RightX, LeftY, RightY])
     plt.title(title)
-
     plt.xlabel('x')
     plt.ylabel('y')
-
     plt.colorbar(shrink=0.55)
 
-    plt.show(block=True)
+
+# ----------------------------------------------------------------------------
+# Verification with a manufactured solution
+# ----------------------------------------------------------------------------
+def verify():
+    """ Method of manufactured solutions: u = sin(x) cos(y), k = 2 + x*y,
+    mixed BCs. The error should drop ~4x each time the grid is refined 2x. """
+
+    u_ex = lambda x, y: np.sin(x) * np.cos(y)
+    ux = lambda x, y: np.cos(x) * np.cos(y)
+    uy = lambda x, y: -np.sin(x) * np.sin(y)
+    k_fun = lambda x, y: 2.0 + x * y
+    # f = -(k_x u_x + k_y u_y + k lap u),  lap u = -2u
+    f_fun = lambda x, y: -(y * ux(x, y) + x * uy(x, y)
+                           - 2.0 * k_fun(x, y) * u_ex(x, y))
+
+    LX, RX, LY, RY = 0.0, 2.0, 0.0, 1.0
+    bc = {
+        'left':   ('dirichlet', u_ex),
+        'top':    ('dirichlet', u_ex),
+        'right':  ('neumann',   lambda x, y:  k_fun(x, y) * ux(x, y)),
+        'bottom': ('neumann',   lambda x, y: -k_fun(x, y) * uy(x, y)),
+    }
+
+    prev = None
+    for N in (20, 40, 80, 160):
+        x, y, dx, dy = generate_grid(LX, LY, RX, RY, 2 * N, N)
+        A, b = assemble_system(x, y, dx, dy, f_fun(x, y), k_fun(x, y), bc)
+        u = solve(A, b, x.shape)
+        err = np.max(np.abs(u - u_ex(x, y)))
+        rate = '' if prev is None else f'  order = {np.log2(prev / err):.2f}'
+        print(f'N = {N:4d}   max error = {err:.3e}{rate}')
+        prev = err
 
 
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
 def main():
 
-    # Problem parameters
-    LeftX = 0.0
-    RightX = 10.0
+    LeftX, RightX = 0.0, 10.0
+    LeftY, RightY = 0.0, 5.0
+    Nx, Ny = 100, 80
 
-    LeftY = 0.0
-    RightY = 5.0
+    x, y, dx, dy = generate_grid(LeftX, LeftY, RightX, RightY, Nx, Ny)
 
-    Nx = 100
-    Ny = 80
+    f = sourcefunc(x, y)
+    k = coefficient(x, y)          # use np.ones_like(x) for k = 1
 
-    # generate mesh grid
-    x,y,dx,dy = generate_grid(LeftX, LeftY,RightX, RightY,Nx, Ny)
+    # Choose BCs per side. Examples:
+    #   ('dirichlet', 1.0)   u = 1
+    #   ('neumann',   0.0)   zero flux (insulated)
+    bc = {
+        'left':   ('dirichlet', 1.0),
+        'right':  ('neumann',   0.0),
+        'bottom': ('neumann',   0.0),
+        'top':    ('dirichlet', 1.0),
+    }
 
-    # FD matrix
-    A = FDLaplacian2D(Nx,Ny,dx,dy)
+    A, b = assemble_system(x, y, dx, dy, f, k, bc)
+    u = solve(A, b, x.shape)
 
-    # source function
-    f = sourcefunc(x,y,Nx,Ny)
-
-    # modify RHS vector f
-    f_mod = apply_nonzero_dirichlet(f,Nx,Ny,dx,dy,LeftX,RightX,LeftY,RightY)
-
-    # solve
-    u = solve(A, f_mod, Nx,Ny,LeftX,RightX,LeftY,RightY,order='f')
-
-    # plots
-    plot_field(f, LeftX,RightX, LeftY,RightY, 'Source function f')
-
-    plot_field(u, LeftX,RightX, LeftY,RightY, 'Solution u')
+    plot_field(f, LeftX, RightX, LeftY, RightY, 'Source function f')
+    plot_field(k, LeftX, RightX, LeftY, RightY, 'Coefficient k')
+    plot_field(u, LeftX, RightX, LeftY, RightY, 'Solution u')
+    plt.show()
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+    if "--verify" in sys.argv:
+        verify()
+    else:
+        main()
