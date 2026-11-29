@@ -40,32 +40,38 @@ pip install numpy scipy matplotlib
 Run the example (a source term made of Gaussian bumps, a smooth $k$, and mixed boundary conditions):
  
 ```bash
-python poisson_fdm_2d.py
+python poisson_fdm.py
 ```
  
 Run the convergence test:
  
 ```bash
-python poisson_fdm_2d.py --verify
+python poisson_fdm.py --verify
 ```
  
 Minimal example:
  
 ```python
-from poisson_fdm_2d import *
+from poisson_fdm import *
  
-x, y, dx, dy = generate_grid(0.0, 0.0, 10.0, 5.0, 100, 80)
- 
-k = coefficient(x, y)                 # or np.ones_like(x)
-A = FDLaplacian2D(k, 100, 80, dx, dy)
- 
+LeftX, RightX = 0.0, 10.0
+LeftY, RightY = 0.0, 5.0
+Nx, Ny = 100, 80
+
+x, y, dx, dy = generate_grid(LeftX, LeftY, RightX, RightY, Nx, Ny)
+
+k = coefficient(x, y)               # np.ones_like(x) gives k = 1
+A = FDLaplacian2D(k, Nx, Ny, dx, dy)
+
+f = sourcefunc(x, y)
 bc = {
-    'left':   ('dirichlet', 1.0),
-    'right':  ('neumann',   0.0),     # zero flux
-    'bottom': ('neumann',   0.0),
-    'top':    ('dirichlet', 1.0),
+        'left':   ('dirichlet', 1.0),
+        'right':  ('neumann',   0.0),
+        'bottom': ('neumann',   0.0),
+        'top':    ('dirichlet', 1.0),
 }
-b, isD, uD = apply_boundary_conditions(sourcefunc(x, y), x, y, dx, dy, bc)
+b, isD, uD = apply_boundary_conditions(f, x, y, dx, dy, bc)
+
 u = solve(A, b, isD, uD)
 ```
  
